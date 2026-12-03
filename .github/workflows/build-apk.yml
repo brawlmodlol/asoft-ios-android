@@ -15,6 +15,14 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Check out ASOFTWARE iOS setup source
+        uses: actions/checkout@v4
+        with:
+          repository: alpersamur3/asoft-ios
+          ref: 3c8d9d7bbde9c88cd87b736b6ab2dce7ff2d6b25
+          path: asoft-ios
+          persist-credentials: false
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -35,25 +43,94 @@ jobs:
             "cmake;3.22.1" \
             "ndk;29.0.13846066"
 
-      - name: Check optional iOS runtime files
+      - name: Restore iOS 16 runtime assets and QEMU
         shell: bash
         run: |
-          missing=0
-          qemu_dir=app/src/main/jniLibs/arm64-v8a
-          if [[ ! -s "$qemu_dir/libqemu.so" || ! -s "$qemu_dir/libqemuimg.so" ]] || ! compgen -G "$qemu_dir/lib_*.so" >/dev/null; then
-            echo "::warning title=QEMU runtime missing::APK compilation can proceed, but the emulator cannot start QEMU until the required native runtime libraries are supplied."
-            missing=1
+          set -euo pipefail
+
+          # Copy the current setup manifest, tools and phone-side setup scripts.
+          ONLY=setup ./pull-setup.sh "$GITHUB_WORKSPACE/asoft-ios"
+
+          # The helper VM and XNU kernel are shipped in the matching upstream Android release.
+          # Pin and verify the APK so a changed upstream asset cannot silently enter this build.
+          apk="$RUNNER_TEMP/asoft-upstream-0.1.7.apk"
+          curl --fail --location --retry 3 --retry-all-errors \
+            "https://github.com/alpersamur3/asoft-ios-android/releases/download/v0.1.7/ASoftware-iOS-Android-0.1.7.apk" \
+            --output "$apk"
+          echo "561dd28f7b943e45a6f3b5fd924fdaa31355c12a0a868b491e63767364e38ea4  $apk" | sha256sum --check
+
+          entries="$RUNNER_TEMP/asoft-upstream-apk-entries.txt"
+          unzip -Z1 "$apk" > "$entries"
+
+          assets="app/src/main/assets"
+          mkdir -p "$assets/helper" "$assets/xnu"
+          for entry in \
+            "assets/helper/Image.gz.bin" \
+            "assets/helper/initrd.gz.bin" \
+            "assets/helper/Image16k.gz.bin" \
+            "assets/xnu/kernel.development.sweet"; do
+            if ! grep -Fxq "$entry" "$entries"; then
+              echo "::error::Upstream APK is missing required runtime asset: $entry"
+              exit 1
+            fi
+            target="$assets/${entry#assets/}"
+            if [[ ! -s "$target" ]]; then
+              unzip -p "$apk" "$entry" > "$target"
+            fi
+            test -s "$target"
+          done
+
+          # QEMU is an executable plus its Termux library closure. Do not copy the
+          # upstream renderer/unpack libraries: this build compiles our fork's C sources.
+          qemu_dir="app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$qemu_dir"
+          for entry in "lib/arm64-v8a/libqemu.so" "lib/arm64-v8a/libqemuimg.so"; do
+            if ! grep -Fxq "$entry" "$entries"; then
+              echo "::error::Upstream APK is missing required QEMU file: $entry"
+              exit 1
+            fi
+            target="$qemu_dir/${entry##*/}"
+            if [[ ! -s "$target" ]]; then
+              unzip -p "$apk" "$entry" > "$target"
+            fi
+            test -s "$target"
+          done
+
+          while IFS= read -r entry; do
+            [[ -n "$entry" ]] || continue
+            target="$qemu_dir/${entry##*/}"
+            if [[ ! -s "$target" ]]; then
+              unzip -p "$apk" "$entry" > "$target"
+            fi
+            test -s "$target"
+          done < <(grep -E '^lib/arm64-v8a/lib_.*\.so$' "$entries" || true)
+
+          if ! compgen -G "$qemu_dir/lib_*.so" >/dev/null; then
+            echo "::error::The upstream APK contained no lib_*.so QEMU dependencies."
+            exit 1
           fi
-          assets=app/src/main/assets
-          if [[ ! -s "$assets/helper/Image.gz.bin" || ! -s "$assets/helper/initrd.gz.bin" || ! -s "$assets/helper/Image16k.gz.bin" || ! -s "$assets/xnu/kernel.development.sweet" || ! -s "$assets/setup/asoft-setup.json" ]]; then
-            echo "::warning title=iOS setup assets missing::The helper VM, iOS 16 kernel or setup files are absent. The APK may compile, but iOS setup/boot will be incomplete."
-            missing=1
-          fi
-          if [[ "$missing" -eq 1 ]]; then
-            echo "Built source APK; one or more runtime-only assets are absent." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Runtime libraries and iOS 16 setup assets were found." >> "$GITHUB_STEP_SUMMARY"
-          fi
+
+          # Fail here instead of uploading an APK that crashes at the first setup step.
+          for file in \
+            "$assets/setup/asoft-setup.json" \
+            "$assets/setup/tools/ipsw-devicetree.py" \
+            "$assets/setup/tools/lzfse.py" \
+            "$assets/setup/tools/mkadt.py" \
+            "$assets/setup/tools/adt.py" \
+            "$assets/setup/tools/mkpayload.py" \
+            "$assets/helper/Image.gz.bin" \
+            "$assets/helper/initrd.gz.bin" \
+            "$assets/helper/Image16k.gz.bin" \
+            "$assets/xnu/kernel.development.sweet" \
+            "$qemu_dir/libqemu.so" \
+            "$qemu_dir/libqemuimg.so"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Required iOS runtime file is missing: $file"
+              exit 1
+            fi
+          done
+
+          echo "iOS 16 setup assets and QEMU runtime are present." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build debug APK
         run: |

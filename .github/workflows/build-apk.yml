@@ -49,7 +49,7 @@ jobs:
           set -euo pipefail
 
           # Copy the current setup manifest, tools and phone-side setup scripts.
-          ONLY=setup ./pull-setup.sh "$GITHUB_WORKSPACE/asoft-ios"
+          ONLY=setup bash ./pull-setup.sh "$GITHUB_WORKSPACE/asoft-ios"
 
           # The helper VM and XNU kernel are shipped in the matching upstream Android release.
           # Pin and verify the APK so a changed upstream asset cannot silently enter this build.

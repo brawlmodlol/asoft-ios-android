@@ -38,6 +38,15 @@ static size_t fb_map_len;
 static int fb_w, fb_h, fb_stride;
 static uint64_t last_sum;
 
+/* A CPU-side copy lets us upload only framebuffer tiles that actually changed. */
+#define DIRTY_TILE_W 64
+#define DIRTY_TILE_H 64
+#define DIRTY_FULL_UPLOAD_PERCENT 35
+static uint8_t *fb_snapshot;
+static size_t fb_snapshot_len;
+static uint8_t *dirty_tiles;
+static size_t dirty_tiles_cap;
+
 static ANativeWindow *win;
 static EGLDisplay dpy = EGL_NO_DISPLAY;
 static EGLSurface surf = EGL_NO_SURFACE;
@@ -569,6 +578,121 @@ static uint64_t fb_sample(void)
     return sum;
 }
 
+/* Keep a reusable snapshot; allocation happens on the GLES render thread. */
+static int ensure_fb_snapshot(void)
+{
+    if (fb_snapshot && fb_snapshot_len == fb_map_len) {
+        return 1;
+    }
+    uint8_t *next = malloc(fb_map_len);
+    if (!next) {
+        LOGE("framebuffer snapshot allocation failed (%zu bytes)", fb_map_len);
+        return 0;
+    }
+    free(fb_snapshot);
+    fb_snapshot = next;
+    fb_snapshot_len = fb_map_len;
+    return 1;
+}
+
+static int ensure_dirty_tiles(size_t count)
+{
+    if (count > dirty_tiles_cap) {
+        uint8_t *next = realloc(dirty_tiles, count);
+        if (!next) {
+            LOGE("dirty tile map allocation failed (%zu bytes)", count);
+            return 0;
+        }
+        dirty_tiles = next;
+        dirty_tiles_cap = count;
+    }
+    memset(dirty_tiles, 0, count);
+    return 1;
+}
+
+/*
+ * Compare 64x64 tiles against the last uploaded image. Changed tiles are copied into the
+ * snapshot and uploaded as horizontal runs, so nearby dirty tiles share one GL call. If a
+ * large part of the screen changed, one full upload is cheaper than hundreds of small calls.
+ * Returns 1 if pixels were uploaded, 0 if the sample changed but no pixels did, -1 on allocation
+ * failure (the caller then falls back to a full upload).
+ */
+static int upload_dirty_tiles(void)
+{
+    int cols = (fb_w + DIRTY_TILE_W - 1) / DIRTY_TILE_W;
+    int rows = (fb_h + DIRTY_TILE_H - 1) / DIRTY_TILE_H;
+    size_t tile_count = (size_t)cols * rows;
+    if (!ensure_dirty_tiles(tile_count)) {
+        return -1;
+    }
+
+    size_t dirty_count = 0;
+    for (int ty = 0; ty < rows; ty++) {
+        int y = ty * DIRTY_TILE_H;
+        int th = fb_h - y;
+        if (th > DIRTY_TILE_H) th = DIRTY_TILE_H;
+        for (int tx = 0; tx < cols; tx++) {
+            int x = tx * DIRTY_TILE_W;
+            int tw = fb_w - x;
+            if (tw > DIRTY_TILE_W) tw = DIRTY_TILE_W;
+            size_t row_bytes = (size_t)tw * 4;
+            int changed = 0;
+            for (int dy = 0; dy < th; dy++) {
+                size_t off = (size_t)(y + dy) * fb_stride + (size_t)x * 4;
+                if (memcmp(fb + off, fb_snapshot + off, row_bytes) != 0) {
+                    changed = 1;
+                    break;
+                }
+            }
+            if (!changed) {
+                continue;
+            }
+            dirty_tiles[(size_t)ty * cols + tx] = 1;
+            dirty_count++;
+            for (int dy = 0; dy < th; dy++) {
+                size_t off = (size_t)(y + dy) * fb_stride + (size_t)x * 4;
+                memcpy(fb_snapshot + off, fb + off, row_bytes);
+            }
+        }
+    }
+
+    if (dirty_count == 0) {
+        return 0;
+    }
+
+    if (dirty_count * 100 >= tile_count * DIRTY_FULL_UPLOAD_PERCENT) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h,
+                        GL_RGBA, GL_UNSIGNED_BYTE, fb);
+        return 1;
+    }
+
+    for (int ty = 0; ty < rows; ty++) {
+        int y = ty * DIRTY_TILE_H;
+        int h = fb_h - y;
+        if (h > DIRTY_TILE_H) h = DIRTY_TILE_H;
+        int tx = 0;
+        while (tx < cols) {
+            while (tx < cols && !dirty_tiles[(size_t)ty * cols + tx]) {
+                tx++;
+            }
+            if (tx == cols) {
+                break;
+            }
+            int first = tx;
+            while (tx < cols && dirty_tiles[(size_t)ty * cols + tx]) {
+                tx++;
+            }
+            int x = first * DIRTY_TILE_W;
+            int right = tx * DIRTY_TILE_W;
+            if (right > fb_w) right = fb_w;
+            const uint8_t *pixels = fb + (size_t)y * fb_stride + (size_t)x * 4;
+            glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, right - x, h,
+                            GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        }
+    }
+    return 1;
+}
+
 /* one display frame: true when something was drawn */
 JNIEXPORT jboolean JNICALL
 Java_com_asoft_ios_Render_frame(JNIEnv *env, jclass cls, jint width, jint height)
@@ -581,7 +705,9 @@ Java_com_asoft_ios_Render_frame(JNIEnv *env, jclass cls, jint width, jint height
     if (!need_upload && !resized && sum == last_sum) {
         return JNI_FALSE;
     }
-    if (need_upload || sum != last_sum) {
+
+    int uploaded = 0;
+    if (need_upload || !fb_snapshot || fb_snapshot_len != fb_map_len) {
         glBindTexture(GL_TEXTURE_2D, tex);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, fb_stride / 4);
         if (need_upload) {
@@ -589,10 +715,32 @@ Java_com_asoft_ios_Render_frame(JNIEnv *env, jclass cls, jint width, jint height
         } else {
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h, GL_RGBA, GL_UNSIGNED_BYTE, fb);
         }
+        if (ensure_fb_snapshot()) {
+            memcpy(fb_snapshot, fb, fb_map_len);
+        }
         need_upload = 0;
-        last_sum = sum;
-        frames_uploaded++;
+        uploaded = 1;
+    } else if (sum != last_sum) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, fb_stride / 4);
+        int result = upload_dirty_tiles();
+        if (result < 0) {
+            /* Low-memory fallback: preserve correctness even without the dirty map. */
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb_w, fb_h,
+                            GL_RGBA, GL_UNSIGNED_BYTE, fb);
+            memcpy(fb_snapshot, fb, fb_map_len);
+            uploaded = 1;
+        } else {
+            uploaded = result > 0;
+        }
     }
+    last_sum = sum;
+    if (uploaded) {
+        frames_uploaded++;
+    } else if (!resized) {
+        return JNI_FALSE;
+    }
+
     surf_w = width;
     surf_h = height;
     /* fit, keeping the guest's aspect */
@@ -625,6 +773,12 @@ Java_com_asoft_ios_Render_clear(JNIEnv *env, jclass cls)
         munmap((void *)fb, fb_map_len);
         fb = NULL;
     }
+    free(fb_snapshot);
+    fb_snapshot = NULL;
+    fb_snapshot_len = 0;
+    free(dirty_tiles);
+    dirty_tiles = NULL;
+    dirty_tiles_cap = 0;
     if (ctx != EGL_NO_CONTEXT) {
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
